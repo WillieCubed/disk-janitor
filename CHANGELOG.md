@@ -6,6 +6,14 @@ All notable changes to this project are documented here. Format loosely follows
 ## Unreleased
 
 ### Fixed
+- pnpm 11 and later get the import method and store too. They ignore every non-auth setting in
+  `~/.npmrc` and read a global `config.yaml`, so they silently fell back to a store on the home
+  volume. Install now writes a delimited block into that file (honoring `XDG_CONFIG_HOME`), moves
+  the user's own copies of those keys aside because pnpm rejects duplicate keys, and uninstall
+  puts them back.
+- The macOS default import method is `clone-or-copy`. Plain `clone` fails with a cross-device
+  error whenever the store and the install target sit on different volumes, which a storage root
+  makes routine, and it broke `pnpm self-update`. Existing configs keep the value they set.
 - `rustc` and `swiftc` are no longer shimmed, and an install removes their old shims. Cargo and
   swift run a compiler once per crate or module, so a `cargo build` started from a terminal (which
   runs unmanaged) turned every compile into its own job, about 11,000 a day on one machine.

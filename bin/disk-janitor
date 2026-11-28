@@ -24,7 +24,9 @@ OS="$(uname -s)"
 case "$OS" in
   Darwin)
     LOG="$HOME/Library/Logs/$APP_NAME.log"; ERRLOG="$HOME/Library/Logs/$APP_NAME.err"
-    DATA_PATH_DEFAULT="/System/Volumes/Data"; NPM_IMPORT_DEFAULT="clone" ;;
+    # A storage root on another volume makes cross-device imports routine, and
+    # plain clone fails on them instead of copying.
+    DATA_PATH_DEFAULT="/System/Volumes/Data"; NPM_IMPORT_DEFAULT="clone-or-copy" ;;
   *)
     LOG="${XDG_STATE_HOME:-$HOME/.local/state}/$APP_NAME/$APP_NAME.log"; ERRLOG="$LOG"
     DATA_PATH_DEFAULT="$HOME"; NPM_IMPORT_DEFAULT="hardlink" ;;
@@ -124,6 +126,48 @@ restore_file() { # path key
     rm -f "$path"
   fi
   rm -f "$origin"
+}
+
+# pnpm 11 and later ignore every non-auth setting in ~/.npmrc and read a global
+# config.yaml instead, so the import method and store must be written there too.
+PNPM_YAML_KEYS='^(packageImportMethod|storeDir):'
+pnpm_config_yaml() { # same lookup order as pnpm's own config directory
+  if [ -n "${XDG_CONFIG_HOME:-}" ]; then printf '%s/pnpm/config.yaml\n' "$XDG_CONFIG_HOME"
+  elif [ "$OS" = Darwin ]; then printf '%s/Library/Preferences/pnpm/config.yaml\n' "$HOME"
+  else printf '%s/.config/pnpm/config.yaml\n' "$HOME"; fi
+}
+pnpm_yaml_unmanaged() { # path: the file minus our block and minus the keys we own
+  # pnpm rejects a YAML file with a duplicate key, so the user's own copies of
+  # our keys have to leave the file while the block holds them.
+  [ -f "$1" ] || return 0
+  awk -v s="$SENTINEL" -v keys="$PNPM_YAML_KEYS" '
+    index($0, "# " s " begin") == 1 { skip = 1; next }
+    index($0, "# " s " end") == 1   { skip = 0; next }
+    skip || $0 ~ keys { next }
+    { print }' "$1"
+}
+manage_pnpm_yaml() { # path body key: own a delimited block, keep the user's other settings
+  local path="$1" body="$2" key="$3"; local origin="$STATE_DIR/origins/$key"
+  mkdir -p "$STATE_DIR/origins" "$STATE_DIR/backups" "$(dirname "$path")"
+  if [ ! -f "$origin" ]; then
+    if [ -f "$path" ] && grep -Eq "$PNPM_YAML_KEYS" "$path"; then
+      grep -E "$PNPM_YAML_KEYS" "$path" > "$STATE_DIR/backups/$key"; echo backup > "$origin"
+    else
+      echo created > "$origin"
+    fi
+  fi
+  { pnpm_yaml_unmanaged "$path"
+    printf '# %s begin\n%s\n# %s end\n' "$SENTINEL" "$body" "$SENTINEL"
+  } > "$path.tmp" && mv -f "$path.tmp" "$path"
+}
+restore_pnpm_yaml() { # path key
+  local path="$1" key="$2"; local origin="$STATE_DIR/origins/$key"
+  [ -f "$origin" ] || return 0
+  { pnpm_yaml_unmanaged "$path"
+    [ "$(cat "$origin")" = backup ] && cat "$STATE_DIR/backups/$key" 2>/dev/null
+  } > "$path.tmp"
+  if grep -q '[^[:space:]]' "$path.tmp"; then mv -f "$path.tmp" "$path"; else rm -f "$path.tmp" "$path"; fi
+  rm -f "$origin" "$STATE_DIR/backups/$key"
 }
 
 # ---------- agent worktree guidance (opt-in) ----------
@@ -350,6 +394,9 @@ target-dir = \"$CARGO_TARGET\"" cargo-config
 "# $SENTINEL — link node_modules from the pnpm store instead of copying
 package-import-method=$NPM_IMPORT_METHOD${PNPM_STORE:+
 store-dir=$PNPM_STORE}" npmrc
+  manage_pnpm_yaml "$(pnpm_config_yaml)" \
+"packageImportMethod: $NPM_IMPORT_METHOD${PNPM_STORE:+
+storeDir: \"$PNPM_STORE\"}" pnpm-config
   ensure_agents_block
   [ "${1:-}" = --quiet ] && return 0
   ok "shared Cargo target dir → $CARGO_TARGET"
@@ -405,6 +452,7 @@ cmd_uninstall() {
   sched_uninstall
   restore_file "$HOME/.cargo/config.toml" cargo-config; ok "~/.cargo/config.toml reverted"
   restore_file "$HOME/.npmrc" npmrc; ok "~/.npmrc reverted"
+  restore_pnpm_yaml "$(pnpm_config_yaml)" pnpm-config; ok "pnpm config.yaml reverted"
   remove_agents_block
   rm -f "$BIN_LINK"; ok "removed $BIN_LINK"
   if [ "$purge" = "--purge" ]; then
@@ -1907,6 +1955,7 @@ cmd_status() {
   fi
   if grep -q "$SENTINEL" "$HOME/.cargo/config.toml" 2>/dev/null; then ok "cargo shared target dir: $TARGET_DIR"; else warn "cargo shared target dir: not configured"; fi
   if grep -q "$SENTINEL" "$HOME/.npmrc" 2>/dev/null; then ok "pnpm linking: on ($NPM_IMPORT_METHOD)"; else warn "pnpm linking: off"; fi
+  if grep -q "$SENTINEL" "$(pnpm_config_yaml)" 2>/dev/null; then ok "pnpm 11+ config: managed"; else warn "pnpm 11+ config: not configured (pnpm 11+ ignores ~/.npmrc)"; fi
   if command -v cargo-sweep >/dev/null 2>&1; then ok "cargo-sweep: $(cargo-sweep --version 2>/dev/null)"; else warn "cargo-sweep: missing"; fi
   if [ "$AGENT_GUIDANCE" = 1 ]; then ok "agent guidance: managed"; else say "  ${c_dim}agent guidance: off${c_0}"; fi
   if [ -L "$BIN_LINK" ]; then ok "CLI on PATH: $BIN_LINK"; else warn "CLI not linked to $BIN_LINK"; fi
